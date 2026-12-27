@@ -1,0 +1,27 @@
+1
+00:00:00,000 --> 00:00:08,772
+Every lead form fails in the same quiet ways. Duplicates. Typos. Spam. And notifications that never arrive.
+
+2
+00:00:08,772 --> 00:00:21,002
+This automation fixes the intake, end to end. A submission enters through an authenticated webhook. It is validated and normalized first, including international phone numbers and Persian or Arabic digits.
+
+3
+00:00:21,002 --> 00:00:24,858
+Honeypot and link spam are rejected, with an audit trail.
+
+4
+00:00:24,858 --> 00:00:33,325
+Then comes idempotency. The same person, resubmitting with different formatting, is recognized as a duplicate, not a second row.
+
+5
+00:00:33,325 --> 00:00:46,470
+New leads are stored in Google Sheets as raw text, so a formula-looking name can never become a formula. Your team gets a Telegram alert in seconds, with a correlation ID that traces the whole journey.
+
+6
+00:00:46,470 --> 00:00:57,039
+And when a service fails? Retries with backoff, a dead-letter queue, ops alerts, a daily report, and hourly health checks. Nothing vanishes silently.
+
+7
+00:00:57,039 --> 00:01:14,455
+It ships as three n8n workflow JSON files, live import not yet tested, plus a tested local reference implementation: sixty-five tests, including failure injection and load. Connect your form, sheet, and Telegram, and every lead lands exactly once, or tells you why not.

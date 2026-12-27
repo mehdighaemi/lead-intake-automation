@@ -1,0 +1,2713 @@
+{
+ "name": "Lead Intake Automation - 01 Main Intake",
+ "nodes": [
+  {
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "lead-capture",
+    "responseMode": "responseNode",
+    "options": {},
+    "authentication": "headerAuth"
+   },
+   "id": "lead-form-webhook",
+   "name": "Lead Form Webhook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    320
+   ],
+   "webhookId": "REPLACE_ME_WEBHOOK_ID",
+   "notes": "POST JSON: {name, email, phone, company, message, source, website?}. Header Auth is ON: create the header credential (secret name/value) and have your backend send it BEFORE activating - a browser form cannot hold a secret, so use a small backend proxy (see README Security). Responses come from the Respond nodes: accepted / duplicate / rejected / service_unavailable.",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Webhook header secret"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "// Validate + normalize one lead-form submission.\n// Only whitelisted fields are kept; extra fields in the payload are ignored.\n// The webhook node wraps the JSON body as { body: {...} }; a direct object\n// payload (manual execution) is also accepted. \"body\" is therefore a reserved\n// key and must not be used as a form field name.\n//\n// Optional configuration: set DEFAULT_COUNTRY_CODE (digits only, e.g. '98')\n// to rewrite local trunk-0 numbers (0912...) to international form\n// (+98912...). Empty (default) means no country is ever guessed, so a local\n// number and its international form are different leads. See README.\nconst DEFAULT_COUNTRY_CODE = '';\n\nconst inputJson = $input.first().json || {};\nconst raw = Object.prototype.hasOwnProperty.call(inputJson, 'body')\n  ? inputJson.body\n  : inputJson;\n\nconst receivedAt = new Date().toISOString();\n// Headers first: correlation/idempotency/rate decisions apply even to a\n// non-object payload, and every return path carries the same fields.\nconst _headers = {};\nfor (const [k, val] of Object.entries((inputJson && inputJson.headers) || {})) {\n  _headers[String(k).toLowerCase()] = val;\n}\nconst _header = (name) => _headers[name] || '';\n// Correlation ID: honour the caller's only in a safe shape/length\n// (^[A-Za-z0-9._-]{1,64}$); anything else (newlines, PII, kilobytes) is\n// replaced with a minted ID and never logged or echoed.\nconst _corrRaw = String(_header('x-correlation-id') || '');\nconst correlationId = /^[A-Za-z0-9._-]{1,64}$/.test(_corrRaw) ? _corrRaw\n  : ('corr_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 12));\n// Idempotency-Key (optional, from the backend proxy). A supplied but\n// malformed key is a 400 invalid_idempotency_key (same as the reference),\n// never a silent fallback. Absent key stores '' (not the dedupe key).\nconst _idemRaw = String(_header('idempotency-key') || '');\nconst idempotencyKeySupplied = _idemRaw !== '';\nconst idempotencyKeyValid = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/.test(_idemRaw);\nconst idempotencyKey = idempotencyKeyValid ? _idemRaw : '';\n// DLQ replay marker (only meaningful behind Header Auth): lets a replayed\n// telegram:notify row send the delayed new-lead alert instead of a\n// repeat-submission alert. Whitelisted stages only.\nconst _replayRaw = String(_header('x-dlq-replay-stage') || '');\nconst replayStage = ['sheets:storage','telegram:notify','telegram:duplicate',\n  'audit:duplicates','audit:rejected'].includes(_replayRaw) ? _replayRaw : '';\n// Best-effort in-workflow rate bucket: 60/min PER CLIENT. Client identity\n// comes from the proxy (X-Forwarded-For first hop, else X-Real-IP /\n// X-Client-Id); without a proxy header all callers share the 'unknown'\n// bucket. Static data is per-instance and resets on restart, so the edge\n// proxy limiter is the real control; this blunts a runaway form/retry storm.\nconst _clientRaw = String(_header('x-forwarded-for') || '').split(',')[0].trim()\n  || String(_header('x-real-ip') || _header('x-client-id') || '');\nconst clientKey = /^[A-Za-z0-9._:-]{1,64}$/.test(_clientRaw) ? _clientRaw : 'unknown';\nlet rateLimited = false;\nlet retryAfterS = 0;\ntry {\n  const _sd = $getWorkflowStaticData('global');\n  const _minute = Math.floor(Date.now() / 60000);\n  if (!_sd.rateBuckets || _sd.rateBuckets.minute !== _minute) {\n    _sd.rateBuckets = { minute: _minute, counts: {} };\n  }\n  const _counts = _sd.rateBuckets.counts;\n  const _key = (_key0 => (_key0 in _counts) || Object.keys(_counts).length < 1000\n    ? _key0 : '__overflow__')(clientKey);\n  _counts[_key] = (_counts[_key] || 0) + 1;\n  if (_counts[_key] > 60) {\n    rateLimited = true;\n    retryAfterS = Math.max(1, 60 - Math.floor((Date.now() % 60000) / 1000));\n  }\n} catch (e) { /* static data unavailable: edge limiter still applies */ }\n\nconst isPlainObject = raw !== null && typeof raw === 'object' && !Array.isArray(raw);\nif (!isPlainObject) {\n  // One clear code only; no field-level noise for a non-object payload.\n  // Same field set as the normal return, so Respond/audit mapping is safe.\n  return [{\n    json: {\n      lead_id: '', name: '', email: '', phone: '', company: '', message: '',\n      name_sheet: '', email_sheet: '', company_sheet: '', message_sheet: '',\n      source: 'unknown', dedupe_key: '', payload_hash: '', valid: false,\n      errors: rateLimited ? ['rate_limited'] : ['invalid_payload'],\n      outcome: rateLimited ? 'rate_limited' : 'rejected',\n      retry_after_s: retryAfterS, received_at: receivedAt,\n      correlation_id: correlationId, idempotency_key: idempotencyKey,\n      idempotency_key_supplied: idempotencyKeySupplied, replay_stage: replayStage,\n    },\n  }];\n}\nconst payload = raw;\n\nconst errors = [];\n// Post-parse size guard (the webhook/reverse proxy should also cap body size).\nif ([...JSON.stringify(payload)].length > 20000) errors.push('payload_too_large');\n\n// Type gate: text fields must be strings when present. Phone may also be a\n// JSON number (common from form builders) but only an integer value; a\n// non-integer number is a type error, never silently rounded or merged.\nconst typeErrors = [];\nfor (const field of ['name', 'email', 'company', 'message', 'source']) {\n  const v = payload[field];\n  if (v !== undefined && v !== null && typeof v !== 'string') {\n    typeErrors.push('invalid_type_' + field);\n  }\n}\nif (payload.phone !== undefined && payload.phone !== null &&\n    typeof payload.phone !== 'string' &&\n    !(typeof payload.phone === 'number' && Number.isInteger(payload.phone))) {\n  typeErrors.push('invalid_type_phone');\n}\nerrors.push(...typeErrors);\n\n// Invisible format characters that can spoof display (bidi overrides,\n// zero-width space, BOM, soft hyphen...) are removed. ZWNJ (U+200C) and ZWJ\n// (U+200D) are deliberately kept: Persian orthography and emoji sequences\n// need them.\nconst INVISIBLE_RE = /[\\u00AD\\u061C\\u180E\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u2069\\uFEFF]/g;\nconst cpLen = (s) => [...s].length;              // Unicode code points\nconst cpSlice = (s, n) => [...s].slice(0, n).join('');\n\n// Lone UTF-16 surrogates (e.g. a raw JSON escape like \\ud800) are not valid\n// Unicode text and crash encodeURIComponent / UTF-8 encoders downstream.\n// Replace each lone surrogate with U+FFFD; valid surrogate pairs (emoji)\n// are preserved. This is what makes a malformed email/phone a clean\n// HTTP 400 instead of a crashed execution.\nfunction wellFormed(s) {\n  let out = '';\n  for (let i = 0; i < s.length; i++) {\n    const code = s.charCodeAt(i);\n    if (code >= 0xD800 && code <= 0xDBFF) {\n      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;\n      if (next >= 0xDC00 && next <= 0xDFFF) {\n        out += s[i] + s[i + 1];\n        i++;\n      } else {\n        out += '\\uFFFD';\n      }\n    } else if (code >= 0xDC00 && code <= 0xDFFF) {\n      out += '\\uFFFD';\n    } else {\n      out += s[i];\n    }\n  }\n  return out;\n}\n\nfunction cleanLine(v) {\n  if (typeof v !== 'string' && typeof v !== 'number') return '';\n  return wellFormed(String(v)).normalize('NFC')\n    .replace(INVISIBLE_RE, '')\n    .replace(/[\\u0000-\\u001F\\u007F\\u0085]/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction cleanMessage(v) {\n  if (typeof v !== 'string') return '';\n  return wellFormed(v).normalize('NFC')\n    .replace(INVISIBLE_RE, '')\n    .replace(/\\r\\n?/g, '\\n')\n    .replace(/[\\u0000-\\u0009\\u000B-\\u001F\\u007F\\u0085]/g, ' ')\n    .replace(/[^\\S\\n]+/g, ' ')\n    .split('\\n').map((line) => line.trim()).join('\\n')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n}\n\n// Persian (U+06F0-06F9), Arabic-Indic (U+0660-0669), Devanagari\n// (U+0966-096F) and fullwidth (U+FF10-FF19) digits, plus fullwidth plus,\n// become ASCII before checks. Other digit scripts are not converted and\n// fail the phone shape check.\nfunction toAsciiDigits(s) {\n  return s.replace(/[\\u0660-\\u0669\\u06F0-\\u06F9\\u0966-\\u096F\\uFF10-\\uFF19\\uFF0B]/g, (ch) => {\n    const code = ch.codePointAt(0);\n    if (code === 0xFF0B) return '+';\n    if (code >= 0xFF10) return String(code - 0xFF10);\n    if (code >= 0x0966 && code <= 0x096F) return String(code - 0x0966);\n    if (code >= 0x06F0) return String(code - 0x06F0);\n    return String(code - 0x0660);\n  });\n}\n\nfunction normalizePhone(value) {\n  if (typeof value === 'number' && !Number.isInteger(value)) return '';\n  const cleaned = toAsciiDigits(cleanLine(value));\n  // A leading minus is a sign, not a separator: -15550102030 (numeric or\n  // string) must fail the shape check, not lose its '-' and pass as a phone.\n  if (cleaned.startsWith('-') || cleaned.startsWith('+-')) {\n    return cleaned.replace(/[\\s()\\/]/g, '');\n  }\n  let p = cleaned.replace(/[\\s\\-()\\/]/g, '');\n  // A dotted decimal like 1234567.89 is not a phone format; dotted groups\n  // (555.010.2030) are. Leave the dot in so the shape check rejects it.\n  if (/^\\+?\\d+\\.\\d{1,2}$/.test(p)) return p;\n  p = p.replace(/\\./g, '');\n  if (p.startsWith('00')) p = '+' + p.slice(2);\n  else if (DEFAULT_COUNTRY_CODE && /^0\\d+$/.test(p)) {\n    p = '+' + DEFAULT_COUNTRY_CODE + p.slice(1);\n  }\n  return p;\n}\n\nfunction normalizeSource(value) {\n  const s = cleanLine(value).toLowerCase().replace(/[^a-z0-9_-]+/g, '-')\n    .replace(/^-+|-+$/g, '').slice(0, 50);\n  return s || 'unknown';\n}\n\n// Shape-only email check (ASCII): one @, dotted local part without leading/\n// trailing/consecutive dots, domain labels without leading/trailing hyphen\n// or underscore, alphabetic TLD of 2+ chars. It does not prove the mailbox\n// exists, and plus-tags / Gmail dots are NOT folded (see README).\nfunction isEmailShape(email) {\n  const parts = email.split('@');\n  if (parts.length !== 2) return false;\n  const [local, domain] = parts;\n  if (!local || local.length > 64) return false;\n  if (!/^[A-Za-z0-9.!#$%&'*+\\/=?^_`{|}~-]+$/.test(local)) return false;\n  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;\n  const labels = domain.split('.');\n  if (labels.length < 2) return false;\n  for (const label of labels) {\n    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)) return false;\n  }\n  return /^[A-Za-z]{2,}$/.test(labels[labels.length - 1]);\n}\n\nconst name = cleanLine(payload.name);\nconst email = cleanLine(payload.email).toLowerCase();\nconst phone = normalizePhone(payload.phone);\nconst company = cleanLine(payload.company);\nconst messageFull = cleanMessage(payload.message);\nconst source = normalizeSource(payload.source);\n\nif (!typeErrors.includes('invalid_type_name')) {\n  if (!name) errors.push('missing_name');\n  else if (cpLen(name) < 2 || cpLen(name) > 100) errors.push('invalid_name_length');\n}\nif (!typeErrors.includes('invalid_type_email')) {\n  if (!email) errors.push('missing_email');\n  else if (cpLen(email) > 254 || !isEmailShape(email)) errors.push('invalid_email');\n}\nif (!typeErrors.includes('invalid_type_phone')) {\n  if (!phone) errors.push('missing_phone');\n  // 7-15 digits, optional leading +; a country code never starts with 0.\n  else if (!/^(?:\\+[1-9]\\d{6,14}|\\d{7,15})$/.test(phone)) errors.push('invalid_phone');\n}\nif (!typeErrors.includes('invalid_type_company') && cpLen(company) > 120) {\n  errors.push('invalid_company_length');\n}\nif (!typeErrors.includes('invalid_type_message')) {\n  if (!messageFull) errors.push('missing_message');\n  else if (cpLen(messageFull) < 5) errors.push('message_too_short');\n  else if (cpLen(messageFull) > 1000) errors.push('message_too_long');\n}\n// Link-spam heuristic: full URLs, www., known shorteners and bare domains\n// each count once; more than two is rejected as spam-like.\nconst linkCount = (messageFull.match(\n  /(?:https?:\\/\\/|www\\.)[^\\s]+|(?:t\\.me|bit\\.ly|tinyurl\\.com)\\/[^\\s]*|(?:[a-z0-9-]+\\.)+(?:com|net|org|io|co|me|ly|info|xyz|top|click|site|online)(?:\\/[^\\s]*)?/gi\n) || []).length;\nif (linkCount > 2) errors.push('spam_like_too_many_links');\n// Honeypot: a hidden \"website\" field humans leave empty. Any non-empty\n// value counts, including non-string values a bot might send (12345, true,\n// [], {}). Deliberate exception: false, 0, a blank/whitespace string, null\n// and an absent field count as untouched, because some form builders\n// serialize an untouched hidden field that way.\nconst honeypot = payload.website;\nconst honeypotFilled = honeypot !== undefined && honeypot !== null &&\n  honeypot !== false && honeypot !== 0 &&\n  !(typeof honeypot === 'string' && honeypot.trim() === '');\nif (honeypotFilled) errors.push('spam_honeypot');\n\n// Compact synchronous SHA-256 (no external dependency, works in the n8n\n// Code node sandbox where require('crypto') may be unavailable).\nfunction sha256Hex(ascii) {\n  const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];\n  let H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];\n  const bytes = [];\n  // wellFormed() is belt-and-braces: email/phone are already sanitized by\n  // cleanLine, but the hash input must never crash on a lone surrogate.\n  const utf8 = unescape(encodeURIComponent(wellFormed(ascii)));\n  for (let i = 0; i < utf8.length; i++) bytes.push(utf8.charCodeAt(i));\n  const bitLen = bytes.length * 8;\n  bytes.push(0x80);\n  while (bytes.length % 64 !== 56) bytes.push(0);\n  for (let i = 7; i >= 0; i--) bytes.push(Math.floor(bitLen / Math.pow(2, i * 8)) & 0xff);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let block = 0; block < bytes.length; block += 64) {\n    const w = new Array(64);\n    for (let t = 0; t < 16; t++) {\n      w[t] = (bytes[block + t*4] << 24) | (bytes[block + t*4 + 1] << 16) |\n             (bytes[block + t*4 + 2] << 8) | bytes[block + t*4 + 3];\n    }\n    for (let t = 16; t < 64; t++) {\n      const s0 = rotr(w[t-15], 7) ^ rotr(w[t-15], 18) ^ (w[t-15] >>> 3);\n      const s1 = rotr(w[t-2], 17) ^ rotr(w[t-2], 19) ^ (w[t-2] >>> 10);\n      w[t] = (w[t-16] + s0 + w[t-7] + s1) | 0;\n    }\n    let [a,b,c,d,e,f,g,h] = H;\n    for (let t = 0; t < 64; t++) {\n      const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);\n      const ch = (e & f) ^ (~e & g);\n      const temp1 = (h + S1 + ch + K[t] + w[t]) | 0;\n      const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);\n      const maj = (a & b) ^ (a & c) ^ (b & c);\n      const temp2 = (S0 + maj) | 0;\n      h=g; g=f; f=e; e=(d+temp1)|0; d=c; c=b; b=a; a=(temp1+temp2)|0;\n    }\n    H = [(H[0]+a)|0,(H[1]+b)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];\n  }\n  return H.map((x) => (x >>> 0).toString(16).padStart(8, '0')).join('');\n}\n\n// Dedupe key: SHA-256 of the normalized email + phone. Resubmissions (form\n// retry, double click, different source, different email case or phone\n// formatting within the documented normalization scope) map to the same key\n// and are answered \"duplicate\" instead of creating another Leads row.\n// Source is stored for first-touch attribution and is deliberately not part\n// of the key. See README \"Idempotency\" for the exact scope and limits.\nconst dedupeKey = sha256Hex(email + '|' + phone);\n\n// Stored/logged copies are capped (code points) so a rejected oversized\n// field cannot bloat the audit tabs; validation above used the full values.\n\n// ---- correlation / idempotency / anti-formula copies / outcome ----\n// (correlationId, idempotencyKey, rateLimited computed at the top.)\n// Canonical hash of the normalized payload: same Idempotency-Key +\n// different normalized payload = HTTP 409 (checked in \"Check Duplicate\"\n// against the Leads payload_hash column). Same rule in the reference app.\nconst payloadHash = sha256Hex(JSON.stringify(\n  [name, email, phone, company, messageFull, source]));\n// Defence in depth on top of Sheets RAW: prefix formula-looking text so a\n// later CSV/Excel export cannot evaluate it either (OWASP). Phone is exempt:\n// validated digits with an optional leading '+' cannot be a formula. Every\n// Sheets append maps the *_sheet copies, including email.\nconst sheetSafe = (value) => {\n  const s = String(value ?? '');\n  return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s;\n};\nif (idempotencyKeySupplied && !idempotencyKeyValid && errors.length === 0) {\n  errors.push('invalid_idempotency_key');\n}\nif (rateLimited) errors.push('rate_limited');\n// Explicit outcome routing (one HTTP answer per submission):\n// rate_limited 429 -> payload_too_large 413 -> invalid_idempotency_key 400\n// -> rejected 400 -> valid. 413 here is the post-parse >20k-code-point\n// guard; the byte cap belongs to the proxy / n8n body-size config.\nconst outcome = rateLimited ? 'rate_limited'\n  : errors.includes('payload_too_large') ? 'payload_too_large'\n  : errors.includes('invalid_idempotency_key') ? 'invalid_idempotency_key'\n  : errors.length ? 'rejected' : 'valid';\n// Structured, PII-free log line (no name/email/message in logs; the\n// correlation ID was shape-validated above, so it cannot inject either).\nconsole.log(JSON.stringify({ event: 'lead_validated', correlation_id: correlationId,\n  valid: errors.length === 0, errors, source, outcome }));\n\nreturn [{\n  json: {\n    lead_id: 'lead_' + dedupeKey.slice(0, 12),\n    name: cpSlice(name, 200),\n    email: cpSlice(email, 320),\n    phone: cpSlice(phone, 32),\n    company: cpSlice(company, 200),\n    message: cpSlice(messageFull, 1000),\n    source,\n    dedupe_key: dedupeKey,\n    payload_hash: payloadHash,\n    valid: errors.length === 0,\n    errors,\n    outcome,\n    retry_after_s: retryAfterS,\n    received_at: receivedAt,\n    correlation_id: correlationId,\n    idempotency_key: idempotencyKey,\n    idempotency_key_supplied: idempotencyKeySupplied,\n    replay_stage: replayStage,\n    name_sheet: sheetSafe(cpSlice(name, 200)),\n    email_sheet: sheetSafe(cpSlice(email, 320)),\n    company_sheet: sheetSafe(cpSlice(company, 200)),\n    message_sheet: sheetSafe(cpSlice(messageFull, 1000)),\n  },\n}];\n"
+   },
+   "id": "validate-normalize",
+   "name": "Validate & Normalize",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    240,
+    320
+   ],
+   "notes": "Whitelist + type gate, normalization (Persian/Arabic/Devanagari/fullwidth digits), honeypot/link anti-spam, dedupe_key, correlation_id, Idempotency-Key, sheet-safe copies, best-effort 60/min rate bucket, structured PII-free log."
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-valid-cond",
+       "leftValue": "={{ $json.valid }}",
+       "rightValue": true,
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "is-valid",
+   "name": "Is Valid?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    1200,
+    320
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "read",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Leads",
+     "mode": "name"
+    },
+    "options": {
+     "filtersUI": {
+      "values": [
+       {
+        "lookupColumn": "dedupe_key",
+        "lookupValue": "={{ $('Validate & Normalize').first().json.dedupe_key }}"
+       }
+      ]
+     }
+    }
+   },
+   "id": "read-existing-leads",
+   "name": "Read Existing Leads",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1440,
+    140
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "alwaysOutputData": true,
+   "notes": "Filtered lookup on dedupe_key (not a whole-tab read). Retry x3; final failure takes the error output: ops alert + HTTP 503. Always Output Data is on so no match does not stop the flow. Backfill dedupe_key on legacy rows or they will not be found - see README."
+  },
+  {
+   "parameters": {
+    "jsCode": "// Duplicate check against rows returned by the filtered Leads lookup.\n// Primary match: dedupe_key (SHA-256 of normalized email|phone, computed in\n// \"Validate & Normalize\"). Fallback, for any row the lookup returns without\n// a key (e.g. if a Sheets version ignores the filter): normalized email AND\n// normalized phone both match. Rows written before dedupe_key existed should\n// be backfilled - see README \"Setup\".\n//\n// Optional configuration: DUPLICATE_WINDOW_DAYS = 0 (default) means a match\n// is a duplicate forever. Set e.g. 90 to treat a match older than 90 days as\n// a returning lead: it then goes through the append-or-update node, which\n// refreshes the original row (status back to \"new\") and notifies the team.\nconst DUPLICATE_WINDOW_DAYS = 0;\n\nconst lead = $('Validate & Normalize').first().json;\n\n// Lone UTF-16 surrogates (e.g. a raw JSON escape like \\ud800) are not valid\n// Unicode text and crash encodeURIComponent / UTF-8 encoders downstream.\n// Replace each lone surrogate with U+FFFD; valid surrogate pairs (emoji)\n// are preserved. This is what makes a malformed email/phone a clean\n// HTTP 400 instead of a crashed execution.\nfunction wellFormed(s) {\n  let out = '';\n  for (let i = 0; i < s.length; i++) {\n    const code = s.charCodeAt(i);\n    if (code >= 0xD800 && code <= 0xDBFF) {\n      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;\n      if (next >= 0xDC00 && next <= 0xDFFF) {\n        out += s[i] + s[i + 1];\n        i++;\n      } else {\n        out += '\\uFFFD';\n      }\n    } else if (code >= 0xDC00 && code <= 0xDFFF) {\n      out += '\\uFFFD';\n    } else {\n      out += s[i];\n    }\n  }\n  return out;\n}\n\n\nfunction toAsciiDigits(s) {\n  return s.replace(/[\\u0660-\\u0669\\u06F0-\\u06F9\\u0966-\\u096F\\uFF10-\\uFF19\\uFF0B]/g, (ch) => {\n    const code = ch.codePointAt(0);\n    if (code === 0xFF0B) return '+';\n    if (code >= 0xFF10) return String(code - 0xFF10);\n    if (code >= 0x0966 && code <= 0x096F) return String(code - 0x0966);\n    if (code >= 0x06F0) return String(code - 0x06F0);\n    return String(code - 0x0660);\n  });\n}\n\nfunction normalizePhone(value) {\n  const cleaned = toAsciiDigits(wellFormed(String(value ?? '')).trim());\n  // Leading minus = sign, not separator (same rule as the Validate node):\n  // a legacy cell holding -15550102030 must not match phone 15550102030.\n  if (cleaned.startsWith('-') || cleaned.startsWith('+-')) {\n    return cleaned.replace(/[\\s()\\/]/g, '');\n  }\n  let p = cleaned.replace(/[\\s\\-()\\/]/g, '');\n  if (/^\\+?\\d+\\.\\d{1,2}$/.test(p)) return p;\n  p = p.replace(/\\./g, '');\n  if (p.startsWith('00')) p = '+' + p.slice(2);\n  return p;\n}\n\n// Dedupe rows come from the dedupe_key lookup; idempotency rows from the\n// idempotency_key lookup (sentinel '__none__' when no key was supplied, so\n// keyless rows never match). Same key + different payload_hash = 409\n// conflict; same key + same payload_hash = idempotent replay (duplicate).\nconst rows = $('Read Existing Leads').all().map((item) => item.json)\n  .filter((row) => row && (row.dedupe_key || row.email));\nconst idemRows = lead.idempotency_key\n  ? $('Read By Idempotency Key').all().map((item) => item.json)\n      .filter((row) => row && String(row.idempotency_key ?? '') === lead.idempotency_key)\n  : [];\nlet conflict = false;\nlet idempotentReplay = false;\nfor (const row of idemRows) {\n  const rowHash = String(row.payload_hash ?? '');\n  if (rowHash && rowHash === lead.payload_hash) idempotentReplay = true;\n  else if (String(row.dedupe_key ?? '').toLowerCase() === lead.dedupe_key && !rowHash) {\n    idempotentReplay = true; // legacy row without payload_hash, same lead\n  } else conflict = true;\n}\n\nlet matchedRow = null;\nlet matchedOn = '';\nfor (const row of rows) {\n  if (row.dedupe_key && String(row.dedupe_key).trim().toLowerCase() === lead.dedupe_key) {\n    matchedRow = row;\n    matchedOn = 'dedupe_key';\n    break;\n  }\n  if (String(row.email ?? '').trim().toLowerCase() === lead.email &&\n      normalizePhone(row.phone) === lead.phone) {\n    matchedRow = row;\n    matchedOn = 'email+phone';\n    break;\n  }\n}\n\nlet duplicate = matchedRow !== null || idempotentReplay;\nif (duplicate && DUPLICATE_WINDOW_DAYS > 0) {\n  const receivedAt = Date.parse(String(matchedRow.received_at ?? ''));\n  if (!Number.isNaN(receivedAt) &&\n      Date.now() - receivedAt > DUPLICATE_WINDOW_DAYS * 24 * 60 * 60 * 1000) {\n    duplicate = false;\n  }\n}\n\nreturn [{\n  json: {\n    ...lead,\n    duplicate: duplicate && !conflict,\n    conflict,\n    idempotent_replay: idempotentReplay && !conflict,\n    duplicate_reason: duplicate && !conflict\n      ? (idempotentReplay && !matchedRow\n          ? 'idempotency-key replay of an already-recorded submission'\n          : 'same normalized email + phone already recorded (matched on ' + matchedOn + ')')\n      : '',\n    existing_lead_id: matchedRow && matchedRow.lead_id\n      ? wellFormed(String(matchedRow.lead_id))\n      : lead.lead_id,\n  },\n}];\n"
+   },
+   "id": "check-duplicate",
+   "name": "Check Duplicate",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1920,
+    140
+   ],
+   "notes": "Duplicate when dedupe_key matches a returned row (or legacy email+phone both match). DUPLICATE_WINDOW_DAYS=0 means duplicate forever; see README."
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-duplicate-cond",
+       "leftValue": "={{ $json.duplicate }}",
+       "rightValue": true,
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "is-duplicate",
+   "name": "Is Duplicate?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    2400,
+    140
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "appendOrUpdate",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Leads",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "received_at": "={{ $('Validate & Normalize').first().json.received_at }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "name": "={{ $('Validate & Normalize').first().json.name_sheet }}",
+      "email": "={{ $('Validate & Normalize').first().json.email_sheet }}",
+      "phone": "={{ $('Validate & Normalize').first().json.phone }}",
+      "company": "={{ $('Validate & Normalize').first().json.company_sheet }}",
+      "message": "={{ $('Validate & Normalize').first().json.message_sheet }}",
+      "source": "={{ $('Validate & Normalize').first().json.source }}",
+      "dedupe_key": "={{ $('Validate & Normalize').first().json.dedupe_key }}",
+      "status": "new",
+      "correlation_id": "={{ $('Validate & Normalize').first().json.correlation_id }}",
+      "idempotency_key": "={{ $('Validate & Normalize').first().json.idempotency_key }}",
+      "payload_hash": "={{ $('Validate & Normalize').first().json.payload_hash }}"
+     },
+     "matchingColumns": [
+      "dedupe_key"
+     ],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "name",
+       "displayName": "name",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "email",
+       "displayName": "email",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "phone",
+       "displayName": "phone",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "company",
+       "displayName": "company",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "message",
+       "displayName": "message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "source",
+       "displayName": "source",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_hash",
+       "displayName": "payload_hash",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   },
+   "id": "append-lead",
+   "name": "Append Lead to Sheets",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    2640,
+    40
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Append-or-update matched on dedupe_key with cellFormat RAW (values stored as text exactly as sent: +phone keeps its +, a leading = stays text, never a formula). Retry x3 is safe here: if a write succeeded but the response was lost, the retry updates the same row instead of adding a second one. Final failure: ops alert + HTTP 503. Name/company/message use sheet-safe copies (apostrophe prefix on formula-looking text) on top of RAW."
+  },
+  {
+   "parameters": {
+    "jsCode": "// Build the Telegram notification text for a new lead. HTML parse mode with\n// every user-supplied value escaped, so a name or message containing <, > or\n// & cannot break the message formatting or inject markup. The message is\n// truncated on a code-point boundary so emoji are never split.\nconst lead = $('Validate & Normalize').first().json;\n// Lone UTF-16 surrogates (e.g. a raw JSON escape like \\ud800) are not valid\n// Unicode text and crash encodeURIComponent / UTF-8 encoders downstream.\n// Replace each lone surrogate with U+FFFD; valid surrogate pairs (emoji)\n// are preserved. This is what makes a malformed email/phone a clean\n// HTTP 400 instead of a crashed execution.\nfunction wellFormed(s) {\n  let out = '';\n  for (let i = 0; i < s.length; i++) {\n    const code = s.charCodeAt(i);\n    if (code >= 0xD800 && code <= 0xDBFF) {\n      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;\n      if (next >= 0xDC00 && next <= 0xDFFF) {\n        out += s[i] + s[i + 1];\n        i++;\n      } else {\n        out += '\\uFFFD';\n      }\n    } else if (code >= 0xDC00 && code <= 0xDFFF) {\n      out += '\\uFFFD';\n    } else {\n      out += s[i];\n    }\n  }\n  return out;\n}\n\nconst esc = (v) => wellFormed(String(v ?? ''))\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst messagePoints = [...wellFormed(String(lead.message ?? ''))];\nconst shortMessage = messagePoints.length > 500\n  ? messagePoints.slice(0, 500).join('') + '...'\n  : wellFormed(String(lead.message ?? ''));\n\nconst telegramText = [\n  '<b>New lead received</b>',\n  '',\n  '<b>Name:</b> ' + esc(lead.name),\n  '<b>Email:</b> ' + esc(lead.email),\n  '<b>Phone:</b> ' + esc(lead.phone),\n  '<b>Company:</b> ' + esc(lead.company || '-'),\n  '<b>Source:</b> ' + esc(lead.source),\n  '<b>Lead ID:</b> ' + esc(lead.lead_id),\n  '<b>Correlation:</b> ' + esc(lead.correlation_id || '-'),\n  '',\n  '<b>Message:</b>',\n  esc(shortMessage),\n].join('\\n');\n\nreturn [{ json: { ...lead, telegram_text: telegramText } }];\n"
+   },
+   "id": "build-telegram-message",
+   "name": "Build Telegram Message",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2880,
+    40
+   ],
+   "notes": "HTML-escaped new-lead notification; message truncated at 500 code points."
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ $json.telegram_text }}",
+    "additionalFields": {
+     "appendAttribution": false,
+     "parse_mode": "HTML",
+     "disable_web_page_preview": true
+    }
+   },
+   "id": "notify-telegram",
+   "name": "Notify Telegram",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    3120,
+    40
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Retry x3. Telegram has no idempotency key: if a send succeeded but the response was lost, a retry can deliver the same notification twice (same Lead ID, so it is recognizable). Final failure: lead stays saved, failure logged to Errors, caller gets accepted + notification_failed warning."
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'accepted', lead_id: $('Validate & Normalize').first().json.lead_id , correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 200
+    }
+   },
+   "id": "respond-accepted",
+   "name": "Respond Accepted",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    3360,
+    40
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Errors",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "received_at": "={{ new Date().toISOString() }}",
+      "workflow": "={{ (() => { const s = String(($workflow.name || 'Lead Capture Automation') ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "node": "Notify Telegram",
+      "error_message": "={{ (() => { const s = String(([...String($json.error?.message ?? $json.error ?? 'Telegram notification failed after retries')].slice(0, 500).join('')) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "execution_id": "={{ $execution.id }}"
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "workflow",
+       "displayName": "workflow",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "node",
+       "displayName": "node",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "execution_id",
+       "displayName": "execution_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   },
+   "id": "log-notification-failure",
+   "name": "Log Notification Failure",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    3120,
+    220
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Lead is saved; only the notification failed. Logged to Errors (cellFormat RAW) for manual follow-up; best-effort."
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'accepted', lead_id: $('Validate & Normalize').first().json.lead_id, warning: 'notification_failed' , correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 200
+    }
+   },
+   "id": "respond-accepted-notify-failed",
+   "name": "Respond Accepted (Notify Failed)",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    3840,
+    220
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Duplicates",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "received_at": "={{ $('Validate & Normalize').first().json.received_at }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "name": "={{ $('Validate & Normalize').first().json.name_sheet }}",
+      "email": "={{ $('Validate & Normalize').first().json.email_sheet }}",
+      "phone": "={{ $('Validate & Normalize').first().json.phone }}",
+      "company": "={{ $('Validate & Normalize').first().json.company_sheet }}",
+      "message": "={{ $('Validate & Normalize').first().json.message_sheet }}",
+      "source": "={{ $('Validate & Normalize').first().json.source }}"
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "name",
+       "displayName": "name",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "email",
+       "displayName": "email",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "phone",
+       "displayName": "phone",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "company",
+       "displayName": "company",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "message",
+       "displayName": "message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "source",
+       "displayName": "source",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   },
+   "id": "log-duplicate-attempt",
+   "name": "Log Duplicate Attempt",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    2640,
+    300
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Audit row with the full repeat submission (name/company/message kept, cellFormat RAW). Best-effort: a logging failure does not change the duplicate answer and is visible in n8n executions."
+  },
+  {
+   "parameters": {
+    "jsCode": "// Build the Telegram alert for a repeat submission (or, when this run is a\n// DLQ replay of a failed telegram:notify, the delayed new-lead alert), so a returning person\n// with a new message is visible to the team instead of being silently\n// filed as a duplicate. Same escaping and code-point truncation as the\n// new-lead notification.\nconst lead = $('Check Duplicate').first().json;\n// Lone UTF-16 surrogates (e.g. a raw JSON escape like \\ud800) are not valid\n// Unicode text and crash encodeURIComponent / UTF-8 encoders downstream.\n// Replace each lone surrogate with U+FFFD; valid surrogate pairs (emoji)\n// are preserved. This is what makes a malformed email/phone a clean\n// HTTP 400 instead of a crashed execution.\nfunction wellFormed(s) {\n  let out = '';\n  for (let i = 0; i < s.length; i++) {\n    const code = s.charCodeAt(i);\n    if (code >= 0xD800 && code <= 0xDBFF) {\n      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;\n      if (next >= 0xDC00 && next <= 0xDFFF) {\n        out += s[i] + s[i + 1];\n        i++;\n      } else {\n        out += '\\uFFFD';\n      }\n    } else if (code >= 0xDC00 && code <= 0xDFFF) {\n      out += '\\uFFFD';\n    } else {\n      out += s[i];\n    }\n  }\n  return out;\n}\n\nconst esc = (v) => wellFormed(String(v ?? ''))\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst messagePoints = [...wellFormed(String(lead.message ?? ''))];\nconst shortMessage = messagePoints.length > 500\n  ? messagePoints.slice(0, 500).join('') + '...'\n  : wellFormed(String(lead.message ?? ''));\n\nconst telegramText = [\n  lead.replay_stage === 'telegram:notify'\n    ? '<b>New lead received (delayed alert replay)</b>'\n    : lead.replay_stage === 'telegram:duplicate'\n      ? '<b>Repeat submission from existing lead (alert replay)</b>'\n      : '<b>Repeat submission from existing lead</b>',\n  '',\n  '<b>Name:</b> ' + esc(lead.name),\n  '<b>Email:</b> ' + esc(lead.email),\n  '<b>Phone:</b> ' + esc(lead.phone),\n  '<b>Company:</b> ' + esc(lead.company || '-'),\n  '<b>Source:</b> ' + esc(lead.source),\n  '<b>Lead ID:</b> ' + esc(lead.existing_lead_id || lead.lead_id),\n  '<b>Correlation:</b> ' + esc(lead.correlation_id || '-'),\n  '',\n  '<b>New message:</b>',\n  esc(shortMessage),\n].join('\\n');\n\nreturn [{ json: { ...lead, telegram_text: telegramText } }];\n"
+   },
+   "id": "build-duplicate-message",
+   "name": "Build Duplicate Message",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    2880,
+    300
+   ],
+   "notes": "HTML-escaped repeat-submission alert with the new message."
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ $json.telegram_text }}",
+    "additionalFields": {
+     "appendAttribution": false,
+     "parse_mode": "HTML",
+     "disable_web_page_preview": true
+    }
+   },
+   "id": "notify-duplicate",
+   "name": "Notify Duplicate on Telegram",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    3120,
+    300
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Best-effort repeat-submission alert (retry x3). Failure does not change the duplicate answer; the attempt is in the Duplicates tab and the failure in n8n executions."
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'duplicate', lead_id: $('Check Duplicate').first().json.existing_lead_id, reason: $('Check Duplicate').first().json.duplicate_reason , correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 200
+    }
+   },
+   "id": "respond-duplicate",
+   "name": "Respond Duplicate",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    3360,
+    300
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Rejected",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "received_at": "={{ $('Validate & Normalize').first().json.received_at }}",
+      "name": "={{ $('Validate & Normalize').first().json.name_sheet }}",
+      "email": "={{ $('Validate & Normalize').first().json.email_sheet }}",
+      "phone": "={{ $('Validate & Normalize').first().json.phone }}",
+      "company": "={{ $('Validate & Normalize').first().json.company_sheet }}",
+      "message": "={{ $('Validate & Normalize').first().json.message_sheet }}",
+      "source": "={{ $('Validate & Normalize').first().json.source }}",
+      "errors": "={{ $('Validate & Normalize').first().json.errors.join(', ') }}"
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "name",
+       "displayName": "name",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "email",
+       "displayName": "email",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "phone",
+       "displayName": "phone",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "company",
+       "displayName": "company",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "message",
+       "displayName": "message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "source",
+       "displayName": "source",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "errors",
+       "displayName": "errors",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   },
+   "id": "log-rejected-lead",
+   "name": "Log Rejected Lead",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1440,
+    520
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Audit row for invalid input with error codes (cellFormat RAW). If this append fails after retries, the caller still gets HTTP 400."
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'rejected', errors: $('Validate & Normalize').first().json.errors , correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 400
+    }
+   },
+   "id": "respond-invalid",
+   "name": "Respond Invalid",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    1680,
+    520
+   ]
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ 'Lead capture: could not read the Leads sheet after retries. Nothing was stored; caller was answered HTTP 503 and may retry. Error: ' + [...String($json.error?.message ?? $json.error ?? 'unknown error')].slice(0, 300).join('') }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "notify-ops-read-failed",
+   "name": "Notify Ops (Sheets Read Failed)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    1920,
+    700
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Best-effort ops alert (retry x3). If this alert itself fails, the caller still gets HTTP 503 and the failure is in n8n executions."
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ 'Lead capture: could not confirm storing the lead in Sheets after retries. Caller was answered HTTP 503 and may retry; if the row was in fact written, the retry is answered duplicate. Error: ' + [...String($json.error?.message ?? $json.error ?? 'unknown error')].slice(0, 300).join('') }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "notify-ops-append-failed",
+   "name": "Notify Ops (Sheets Append Failed)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    2640,
+    700
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Best-effort ops alert (retry x3). If this alert itself fails, the caller still gets HTTP 503 and the failure is in n8n executions."
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'service_unavailable', retryable: true, reason: 'storage temporarily unavailable; please retry' , correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 503
+    }
+   },
+   "id": "respond-service-unavailable",
+   "name": "Respond Service Unavailable",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    3600,
+    700
+   ]
+  },
+  {
+   "id": "log-dlq-notify",
+   "name": "Log to DLQ (Notify Failed)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    3360,
+    220
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "RAW cell format (anti formula-injection). Best-effort audit/DLQ write: failure is visible in executions and must not change the caller response.",
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "queued_at": "={{ new Date().toISOString() }}",
+      "dlq_id": "={{ 'dlq_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 10) }}",
+      "stage": "telegram:notify",
+      "correlation_id": "={{ $('Validate & Normalize').first().json.correlation_id }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "dedupe_key": "={{ $('Validate & Normalize').first().json.dedupe_key }}",
+      "idempotency_key": "={{ $('Validate & Normalize').first().json.idempotency_key }}",
+      "payload_json": "={{ JSON.stringify({ name: $('Validate & Normalize').first().json.name, email: $('Validate & Normalize').first().json.email, phone: $('Validate & Normalize').first().json.phone, company: $('Validate & Normalize').first().json.company, message: $('Validate & Normalize').first().json.message, source: $('Validate & Normalize').first().json.source }) }}",
+      "error_message": "={{ (() => { const s = String(([...String($('Notify Telegram').first().json.error?.message ?? 'Telegram notification failed after retries')].slice(0,500).join('')) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "attempts": "0",
+      "status": "queued",
+      "last_attempt_at": "",
+      "last_error": ""
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "queued_at",
+       "displayName": "queued_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "stage",
+       "displayName": "stage",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_json",
+       "displayName": "payload_json",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   }
+  },
+  {
+   "id": "log-dlq-storage",
+   "name": "Log to DLQ (Storage Failed)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    3120,
+    700
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "RAW cell format (anti formula-injection). Best-effort audit/DLQ write: failure is visible in executions and must not change the caller response.",
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "queued_at": "={{ new Date().toISOString() }}",
+      "dlq_id": "={{ 'dlq_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 10) }}",
+      "stage": "sheets:storage",
+      "correlation_id": "={{ $('Validate & Normalize').first().json.correlation_id }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "dedupe_key": "={{ $('Validate & Normalize').first().json.dedupe_key }}",
+      "idempotency_key": "={{ $('Validate & Normalize').first().json.idempotency_key }}",
+      "payload_json": "={{ JSON.stringify({ name: $('Validate & Normalize').first().json.name, email: $('Validate & Normalize').first().json.email, phone: $('Validate & Normalize').first().json.phone, company: $('Validate & Normalize').first().json.company, message: $('Validate & Normalize').first().json.message, source: $('Validate & Normalize').first().json.source }) }}",
+      "error_message": "={{ (() => { const s = String(('Sheets storage failed after retries; caller answered 503 (see execution)') ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "attempts": "0",
+      "status": "queued",
+      "last_attempt_at": "",
+      "last_error": ""
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "queued_at",
+       "displayName": "queued_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "stage",
+       "displayName": "stage",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_json",
+       "displayName": "payload_json",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   }
+  },
+  {
+   "id": "setup-note-v3",
+   "name": "Setup (read first)",
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "position": [
+    -320,
+    -420
+   ],
+   "parameters": {
+    "content": "## Lead Intake Automation - main intake\n1. Import workflows 01, 02, 03. Do NOT activate yet.\n2. Replace every REPLACE_ME (spreadsheet, chat, credentials, webhook id).\n3. Create tabs Leads/Rejected/Duplicates/Errors/DLQ with the exact headers in README (incl. payload_hash, dlq_id, last_attempt_at, last_error).\n4. Header Auth ON: backend proxy sends the secret header + X-Forwarded-For (per-client rate bucket). Browser forms cannot hold secrets.\n5. Settings -> Error Workflow = '02 Error + DLQ'. Activate 03 for daily report + health alerts.\n6. Live-test: new / duplicate / invalid / 409 / 429 / '=2+2' name / missing header. See README activation checklist.",
+    "height": 360,
+    "width": 560,
+    "color": 4
+   }
+  },
+  {
+   "id": "resilience-note",
+   "name": "Retries, DLQ, race note",
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "position": [
+    -320,
+    40
+   ],
+   "parameters": {
+    "content": "## Resilience map\n- Sheets/Telegram nodes: retry x3, fixed 2s (n8n native retry has no backoff/jitter; exponential backoff + jitter is in the reference app and DLQ replay spacing).\n- Outcomes: 200 accepted/duplicate, 400 rejected/invalid key, 409 idempotency conflict, 413 oversized (post-parse), 429 rate limited (per client), 503 storage unavailable.\n- Storage failure -> DLQ row + ops alert + HTTP 503 (retry is safe). Telegram failure -> lead saved, DLQ row, accepted + notification_failed. Audit/duplicate-alert failures -> DLQ rows too; nothing is swallowed (no continueRegularOutput).\n- The DLQ lives in Sheets: during a Sheets outage the DLQ append can fail too; then an ops Telegram alert fires and the caller retry (503) is the safety net.\n- Sheets has NO unique constraint: lookup-then-write can race on truly simultaneous submissions. Sequential duplicates are guaranteed; for hard guarantees move dedupe to a DB/CRM unique index.",
+    "height": 360,
+    "width": 560,
+    "color": 5
+   }
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-rate-limited-cond",
+       "leftValue": "={{ $json.outcome }}",
+       "rightValue": "rate_limited",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "is-rate-limited",
+   "name": "Is Rate Limited?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    480,
+    320
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-payload-too-large-cond",
+       "leftValue": "={{ $json.outcome }}",
+       "rightValue": "payload_too_large",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "is-payload-too-large",
+   "name": "Is Payload Too Large?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    720,
+    320
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-invalid-idem-cond",
+       "leftValue": "={{ $json.outcome }}",
+       "rightValue": "invalid_idempotency_key",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "is-invalid-idem",
+   "name": "Is Invalid Idempotency Key?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    960,
+    320
+   ]
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'rate_limited', retryable: true, retry_after_s: $('Validate & Normalize').first().json.retry_after_s, correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 429
+    }
+   },
+   "id": "respond-rate-limited",
+   "name": "Respond Rate Limited",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    480,
+    520
+   ]
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'payload_too_large', correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 413
+    }
+   },
+   "id": "respond-payload-too-large",
+   "name": "Respond Payload Too Large",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    720,
+    520
+   ]
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'rejected', errors: ['invalid_idempotency_key'], correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 400
+    }
+   },
+   "id": "respond-invalid-idem",
+   "name": "Respond Invalid Idempotency Key",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    960,
+    520
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "read",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Leads",
+     "mode": "name"
+    },
+    "options": {
+     "filtersUI": {
+      "values": [
+       {
+        "lookupColumn": "idempotency_key",
+        "lookupValue": "={{ $('Validate & Normalize').first().json.idempotency_key || '__none__' }}"
+       }
+      ]
+     }
+    }
+   },
+   "id": "read-by-idempotency-key",
+   "name": "Read By Idempotency Key",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1680,
+    140
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "alwaysOutputData": true,
+   "notes": "Filtered lookup on idempotency_key for the 409 conflict check (sentinel '__none__' when the caller sent no key). Failure takes the error output: ops alert + HTTP 503, same as the dedupe lookup."
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "is-conflict-cond",
+       "leftValue": "={{ $json.conflict }}",
+       "rightValue": true,
+       "operator": {
+        "type": "boolean",
+        "operation": "true",
+        "singleValue": true
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "is-conflict",
+   "name": "Is Conflict?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    2160,
+    140
+   ]
+  },
+  {
+   "parameters": {
+    "respondWith": "json",
+    "responseBody": "={{ JSON.stringify({ status: 'idempotency_conflict', correlation_id: $('Validate & Normalize').first().json.correlation_id }) }}",
+    "options": {
+     "responseCode": 409
+    }
+   },
+   "id": "respond-conflict",
+   "name": "Respond Conflict",
+   "type": "n8n-nodes-base.respondToWebhook",
+   "typeVersion": 1.1,
+   "position": [
+    2160,
+    320
+   ]
+  },
+  {
+   "id": "log-dlq-duplicate-audit",
+   "name": "Log to DLQ (Duplicate Audit Failed)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    2640,
+    480
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Duplicates audit append failed: queue the lead payload in the DLQ (stage audit:duplicates) instead of swallowing it. Replay re-runs the duplicate path (audit append retried; a repeat alert may be sent).",
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "queued_at": "={{ new Date().toISOString() }}",
+      "dlq_id": "={{ 'dlq_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 10) }}",
+      "stage": "audit:duplicates",
+      "correlation_id": "={{ $('Validate & Normalize').first().json.correlation_id }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "dedupe_key": "={{ $('Validate & Normalize').first().json.dedupe_key }}",
+      "idempotency_key": "={{ $('Validate & Normalize').first().json.idempotency_key }}",
+      "payload_json": "={{ JSON.stringify({ name: $('Validate & Normalize').first().json.name, email: $('Validate & Normalize').first().json.email, phone: $('Validate & Normalize').first().json.phone, company: $('Validate & Normalize').first().json.company, message: $('Validate & Normalize').first().json.message, source: $('Validate & Normalize').first().json.source }) }}",
+      "error_message": "={{ (() => { const s = String(([...String($json.error?.message ?? $json.error ?? 'Duplicates audit append failed after retries')].slice(0,500).join('')) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "attempts": "0",
+      "status": "queued",
+      "last_attempt_at": "",
+      "last_error": ""
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "queued_at",
+       "displayName": "queued_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "stage",
+       "displayName": "stage",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_json",
+       "displayName": "payload_json",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "log-dlq-duplicate-notify",
+   "name": "Log to DLQ (Duplicate Notify Failed)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    3120,
+    480
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Repeat-submission Telegram alert failed: queue in the DLQ (stage telegram:duplicate) for replay, same as a failed new-lead alert.",
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "queued_at": "={{ new Date().toISOString() }}",
+      "dlq_id": "={{ 'dlq_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 10) }}",
+      "stage": "telegram:duplicate",
+      "correlation_id": "={{ $('Validate & Normalize').first().json.correlation_id }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "dedupe_key": "={{ $('Validate & Normalize').first().json.dedupe_key }}",
+      "idempotency_key": "={{ $('Validate & Normalize').first().json.idempotency_key }}",
+      "payload_json": "={{ JSON.stringify({ name: $('Validate & Normalize').first().json.name, email: $('Validate & Normalize').first().json.email, phone: $('Validate & Normalize').first().json.phone, company: $('Validate & Normalize').first().json.company, message: $('Validate & Normalize').first().json.message, source: $('Validate & Normalize').first().json.source }) }}",
+      "error_message": "={{ (() => { const s = String(([...String($json.error?.message ?? $json.error ?? 'Duplicate Telegram alert failed after retries')].slice(0,500).join('')) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "attempts": "0",
+      "status": "queued",
+      "last_attempt_at": "",
+      "last_error": ""
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "queued_at",
+       "displayName": "queued_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "stage",
+       "displayName": "stage",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_json",
+       "displayName": "payload_json",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "log-dlq-rejected-audit",
+   "name": "Log to DLQ (Rejected Audit Failed)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1440,
+    700
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Rejected audit append failed: queue the payload in the DLQ (stage audit:rejected). Replay re-submits it; the expected 400 then marks the row done once the audit row lands.",
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "queued_at": "={{ new Date().toISOString() }}",
+      "dlq_id": "={{ 'dlq_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 10) }}",
+      "stage": "audit:rejected",
+      "correlation_id": "={{ $('Validate & Normalize').first().json.correlation_id }}",
+      "lead_id": "={{ $('Validate & Normalize').first().json.lead_id }}",
+      "dedupe_key": "={{ $('Validate & Normalize').first().json.dedupe_key }}",
+      "idempotency_key": "={{ $('Validate & Normalize').first().json.idempotency_key }}",
+      "payload_json": "={{ JSON.stringify({ name: $('Validate & Normalize').first().json.name, email: $('Validate & Normalize').first().json.email, phone: $('Validate & Normalize').first().json.phone, company: $('Validate & Normalize').first().json.company, message: $('Validate & Normalize').first().json.message, source: $('Validate & Normalize').first().json.source }) }}",
+      "error_message": "={{ (() => { const s = String(([...String($json.error?.message ?? $json.error ?? 'Rejected audit append failed after retries')].slice(0,500).join('')) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}",
+      "attempts": "0",
+      "status": "queued",
+      "last_attempt_at": "",
+      "last_error": ""
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "queued_at",
+       "displayName": "queued_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "stage",
+       "displayName": "stage",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_json",
+       "displayName": "payload_json",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ]
+    }
+   }
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ 'Lead capture: DLQ write FAILED (stage telegram:notify). Sheets may be down; correlation ' + $('Validate & Normalize').first().json.correlation_id + '. The caller answer / retry is the safety net until Sheets recovers. Error: ' + [...String($json.error?.message ?? $json.error ?? 'unknown error')].slice(0, 300).join('') }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "alert-dlq-fail-notify",
+   "name": "Alert Ops (DLQ Write Failed: Notify)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    3600,
+    220
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "notes": "Last-resort alert when the DLQ append itself fails (e.g. Sheets outage: the DLQ lives in Sheets, so capture is correlated with that outage). If this alert also fails, the execution errors into the Error Workflow and the caller gets no success answer; retry is safe on every branch."
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ 'Lead capture: DLQ write FAILED (stage sheets:storage). Sheets may be down; correlation ' + $('Validate & Normalize').first().json.correlation_id + '. The caller answer / retry is the safety net until Sheets recovers. Error: ' + [...String($json.error?.message ?? $json.error ?? 'unknown error')].slice(0, 300).join('') }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "alert-dlq-fail-storage",
+   "name": "Alert Ops (DLQ Write Failed: Storage)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    3360,
+    700
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "notes": "Last-resort alert when the DLQ append itself fails (e.g. Sheets outage: the DLQ lives in Sheets, so capture is correlated with that outage). If this alert also fails, the execution errors into the Error Workflow and the caller gets no success answer; retry is safe on every branch."
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ 'Lead capture: DLQ write FAILED (stage duplicate audit/notify). Sheets may be down; correlation ' + $('Validate & Normalize').first().json.correlation_id + '. The caller answer / retry is the safety net until Sheets recovers. Error: ' + [...String($json.error?.message ?? $json.error ?? 'unknown error')].slice(0, 300).join('') }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "alert-dlq-fail-duplicate",
+   "name": "Alert Ops (DLQ Write Failed: Duplicate)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    3360,
+    480
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "notes": "Last-resort alert when the DLQ append itself fails (e.g. Sheets outage: the DLQ lives in Sheets, so capture is correlated with that outage). If this alert also fails, the execution errors into the Error Workflow and the caller gets no success answer; retry is safe on every branch."
+  },
+  {
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ 'Lead capture: DLQ write FAILED (stage audit:rejected). Sheets may be down; correlation ' + $('Validate & Normalize').first().json.correlation_id + '. The caller answer / retry is the safety net until Sheets recovers. Error: ' + [...String($json.error?.message ?? $json.error ?? 'unknown error')].slice(0, 300).join('') }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "id": "alert-dlq-fail-rejected",
+   "name": "Alert Ops (DLQ Write Failed: Rejected)",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    1680,
+    700
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "notes": "Last-resort alert when the DLQ append itself fails (e.g. Sheets outage: the DLQ lives in Sheets, so capture is correlated with that outage). If this alert also fails, the execution errors into the Error Workflow and the caller gets no success answer; retry is safe on every branch."
+  }
+ ],
+ "connections": {
+  "Lead Form Webhook": {
+   "main": [
+    [
+     {
+      "node": "Validate & Normalize",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Validate & Normalize": {
+   "main": [
+    [
+     {
+      "node": "Is Rate Limited?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is Valid?": {
+   "main": [
+    [
+     {
+      "node": "Read Existing Leads",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log Rejected Lead",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Read Existing Leads": {
+   "main": [
+    [
+     {
+      "node": "Read By Idempotency Key",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Notify Ops (Sheets Read Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Check Duplicate": {
+   "main": [
+    [
+     {
+      "node": "Is Conflict?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is Duplicate?": {
+   "main": [
+    [
+     {
+      "node": "Log Duplicate Attempt",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Append Lead to Sheets",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Append Lead to Sheets": {
+   "main": [
+    [
+     {
+      "node": "Build Telegram Message",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Notify Ops (Sheets Append Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build Telegram Message": {
+   "main": [
+    [
+     {
+      "node": "Notify Telegram",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Notify Telegram": {
+   "main": [
+    [
+     {
+      "node": "Respond Accepted",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log Notification Failure",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log Notification Failure": {
+   "main": [
+    [
+     {
+      "node": "Log to DLQ (Notify Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Notify Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log Duplicate Attempt": {
+   "main": [
+    [
+     {
+      "node": "Build Duplicate Message",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Duplicate Audit Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log Rejected Lead": {
+   "main": [
+    [
+     {
+      "node": "Respond Invalid",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Rejected Audit Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Notify Ops (Sheets Read Failed)": {
+   "main": [
+    [
+     {
+      "node": "Log to DLQ (Storage Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Storage Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Notify Ops (Sheets Append Failed)": {
+   "main": [
+    [
+     {
+      "node": "Log to DLQ (Storage Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Storage Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Build Duplicate Message": {
+   "main": [
+    [
+     {
+      "node": "Notify Duplicate on Telegram",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Notify Duplicate on Telegram": {
+   "main": [
+    [
+     {
+      "node": "Respond Duplicate",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Duplicate Notify Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log to DLQ (Notify Failed)": {
+   "main": [
+    [
+     {
+      "node": "Respond Accepted (Notify Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Alert Ops (DLQ Write Failed: Notify)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log to DLQ (Storage Failed)": {
+   "main": [
+    [
+     {
+      "node": "Respond Service Unavailable",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Alert Ops (DLQ Write Failed: Storage)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is Rate Limited?": {
+   "main": [
+    [
+     {
+      "node": "Respond Rate Limited",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Is Payload Too Large?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is Payload Too Large?": {
+   "main": [
+    [
+     {
+      "node": "Respond Payload Too Large",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Is Invalid Idempotency Key?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is Invalid Idempotency Key?": {
+   "main": [
+    [
+     {
+      "node": "Respond Invalid Idempotency Key",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Is Valid?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Read By Idempotency Key": {
+   "main": [
+    [
+     {
+      "node": "Check Duplicate",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Notify Ops (Sheets Read Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Is Conflict?": {
+   "main": [
+    [
+     {
+      "node": "Respond Conflict",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Is Duplicate?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log to DLQ (Duplicate Audit Failed)": {
+   "main": [
+    [
+     {
+      "node": "Build Duplicate Message",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Alert Ops (DLQ Write Failed: Duplicate)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log to DLQ (Duplicate Notify Failed)": {
+   "main": [
+    [
+     {
+      "node": "Respond Duplicate",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Alert Ops (DLQ Write Failed: Duplicate)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Alert Ops (DLQ Write Failed: Duplicate)": {
+   "main": [
+    [
+     {
+      "node": "Respond Duplicate",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log to DLQ (Rejected Audit Failed)": {
+   "main": [
+    [
+     {
+      "node": "Respond Invalid",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Alert Ops (DLQ Write Failed: Rejected)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Alert Ops (DLQ Write Failed: Rejected)": {
+   "main": [
+    [
+     {
+      "node": "Respond Invalid",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Alert Ops (DLQ Write Failed: Notify)": {
+   "main": [
+    [
+     {
+      "node": "Respond Accepted (Notify Failed)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Alert Ops (DLQ Write Failed: Storage)": {
+   "main": [
+    [
+     {
+      "node": "Respond Service Unavailable",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "saveManualExecutions": false,
+  "saveDataSuccessExecution": "none",
+  "saveDataErrorExecution": "all",
+  "executionTimeout": 120,
+  "timezone": "UTC"
+ },
+ "pinData": {
+  "Lead Form Webhook": [
+   {
+    "json": {
+     "body": {
+      "name": "Alice Example",
+      "email": "alice@example.com",
+      "phone": "+1 555 010 2030",
+      "company": "Example Co",
+      "message": "Hello, I would like a quote for your service.",
+      "source": "website-form"
+     }
+    }
+   }
+  ]
+ },
+ "meta": {
+  "templateCredsSetupCompleted": false,
+  "notes": "Reference implementation; not yet imported into a live n8n (see README honest status)."
+ }
+}

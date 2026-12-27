@@ -1,0 +1,7 @@
+[
+  {"name": "Alice Example", "email": "alice@example.com", "phone": "+1 555 010 2030", "company": "Example Co", "message": "Hello, I would like a quote for your service.", "source": "website-form"},
+  {"name": "ALICE EXAMPLE", "email": "ALICE@Example.COM", "phone": "+1 (555) 010-2030", "message": "Following up on my earlier message, thanks.", "source": "google-ads"},
+  {"name": "Sara Ahmadi", "email": "sara@example.com", "phone": "+۹۸ ۹۱۲ ۳۴۵ ۶۷۸۹", "message": "Please send pricing for automation setup.", "source": "landing-page"},
+  {"name": "=2+2", "email": "formula@example.com", "phone": "+44 20 7946 0958", "message": "Testing formula-looking input handling here.", "source": "website-form"},
+  {"name": "Bot", "email": "bot@example.com", "phone": "+15550109999", "message": "cheap links http://a.example http://b.example http://c.example", "website": "http://spam.example"}
+]

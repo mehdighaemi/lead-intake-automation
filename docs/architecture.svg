@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+<rect width="1280" height="720" fill="#0b1220"/>
+<text x="64" y="66" font-family="sans-serif" font-size="19" font-weight="bold" fill="#2dd4bf">LEAD INTAKE AUTOMATION</text>
+<text x="64" y="116" font-family="sans-serif" font-size="44" font-weight="bold" fill="#f1f5f9">Architecture: every lead, accounted for</text>
+<rect x="64" y="190" width="236" height="140" rx="18" fill="#131e33" stroke="#38bdf8" stroke-width="2"/>
+<text x="90" y="232" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">1  FORM+PROXY</text>
+<text x="90" y="272" font-family="sans-serif" font-size="19" fill="#94a3b8">Browser form</text>
+<text x="90" y="301" font-family="sans-serif" font-size="19" fill="#94a3b8">Proxy adds secret</text>
+<text x="90" y="330" font-family="sans-serif" font-size="19" fill="#94a3b8">Captcha + rate limit</text>
+<rect x="340" y="190" width="236" height="140" rx="18" fill="#131e33" stroke="#2dd4bf" stroke-width="2"/>
+<text x="366" y="232" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">2  AUTH HOOK</text>
+<text x="366" y="272" font-family="sans-serif" font-size="19" fill="#94a3b8">Header Auth ON</text>
+<text x="366" y="301" font-family="sans-serif" font-size="19" fill="#94a3b8">Corr. + idempotency</text>
+<text x="366" y="330" font-family="sans-serif" font-size="19" fill="#94a3b8">401 / 409 / 413 / 429</text>
+<rect x="616" y="190" width="236" height="140" rx="18" fill="#131e33" stroke="#2dd4bf" stroke-width="2"/>
+<text x="642" y="232" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">3  VALIDATE</text>
+<text x="642" y="272" font-family="sans-serif" font-size="19" fill="#94a3b8">Intl + Persian digits</text>
+<text x="642" y="301" font-family="sans-serif" font-size="19" fill="#94a3b8">Honeypot + link spam</text>
+<text x="642" y="330" font-family="sans-serif" font-size="19" fill="#94a3b8">Rejected -> 400</text>
+<rect x="892" y="190" width="324" height="140" rx="18" fill="#131e33" stroke="#fbbf24" stroke-width="2"/>
+<text x="918" y="232" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">4  DEDUPE</text>
+<text x="918" y="272" font-family="sans-serif" font-size="19" fill="#94a3b8">SHA-256(email|phone)</text>
+<text x="918" y="301" font-family="sans-serif" font-size="19" fill="#94a3b8">Duplicate = no 2nd row</text>
+<text x="918" y="330" font-family="sans-serif" font-size="19" fill="#94a3b8">Race note: README</text>
+<rect x="340" y="380" width="236" height="140" rx="18" fill="#131e33" stroke="#4ade80" stroke-width="2"/>
+<text x="366" y="422" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">5  SHEETS (RAW)</text>
+<text x="366" y="462" font-family="sans-serif" font-size="19" fill="#94a3b8">Append-or-update</text>
+<text x="366" y="491" font-family="sans-serif" font-size="19" fill="#94a3b8">RAW anti-formula</text>
+<text x="366" y="520" font-family="sans-serif" font-size="19" fill="#94a3b8">5 tabs incl. DLQ</text>
+<rect x="616" y="380" width="236" height="140" rx="18" fill="#131e33" stroke="#38bdf8" stroke-width="2"/>
+<text x="642" y="422" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">6  TELEGRAM</text>
+<text x="642" y="462" font-family="sans-serif" font-size="19" fill="#94a3b8">New + repeat alerts</text>
+<text x="642" y="491" font-family="sans-serif" font-size="19" fill="#94a3b8">Escaped + correlation</text>
+<text x="642" y="520" font-family="sans-serif" font-size="19" fill="#94a3b8">Fail -> warning</text>
+<rect x="892" y="380" width="324" height="140" rx="18" fill="#131e33" stroke="#fbbf24" stroke-width="2"/>
+<text x="918" y="422" font-family="sans-serif" font-size="22" font-weight="bold" fill="#f1f5f9">OPS LAYER</text>
+<text x="918" y="462" font-family="sans-serif" font-size="19" fill="#94a3b8">Backoff + jitter, DLQ</text>
+<text x="918" y="491" font-family="sans-serif" font-size="19" fill="#94a3b8">Daily report 09:00</text>
+<text x="918" y="520" font-family="sans-serif" font-size="19" fill="#94a3b8">Hourly health alert</text>
+<text x="64" y="600" font-family="sans-serif" font-size="20" font-weight="bold" fill="#f1f5f9">Outcomes (n8n + reference): 200 · 400 · 409 conflict · 413 oversized · 429 limited · 503 retryable</text>
+<text x="64" y="640" font-family="sans-serif" font-size="18" fill="#94a3b8">3 n8n workflow JSON files (live import not yet tested) + tested local reference implementation (mock Sheets/Telegram).</text></svg>

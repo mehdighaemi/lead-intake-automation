@@ -1,0 +1,958 @@
+{
+ "name": "Lead Intake Automation - 02 Error + DLQ",
+ "nodes": [
+  {
+   "id": "error-trigger",
+   "name": "Error Trigger",
+   "type": "n8n-nodes-base.errorTrigger",
+   "typeVersion": 1,
+   "position": [
+    0,
+    0
+   ],
+   "parameters": {}
+  },
+  {
+   "parameters": {
+    "jsCode": "// Normalize an Error Trigger payload into flat fields for the Errors sheet\n// and a plain-text Telegram alert (the Telegram node has NO parse mode, so\n// error text containing <, > or & can never break message formatting).\n// Long messages are truncated on a code-point boundary. *_sheet copies are\n// formula-safe for Sheets/CSV export.\n// Lone UTF-16 surrogates (e.g. a raw JSON escape like \\ud800) are not valid\n// Unicode text and crash encodeURIComponent / UTF-8 encoders downstream.\n// Replace each lone surrogate with U+FFFD; valid surrogate pairs (emoji)\n// are preserved. This is what makes a malformed email/phone a clean\n// HTTP 400 instead of a crashed execution.\nfunction wellFormed(s) {\n  let out = '';\n  for (let i = 0; i < s.length; i++) {\n    const code = s.charCodeAt(i);\n    if (code >= 0xD800 && code <= 0xDBFF) {\n      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;\n      if (next >= 0xDC00 && next <= 0xDFFF) {\n        out += s[i] + s[i + 1];\n        i++;\n      } else {\n        out += '\\uFFFD';\n      }\n    } else if (code >= 0xDC00 && code <= 0xDFFF) {\n      out += '\\uFFFD';\n    } else {\n      out += s[i];\n    }\n  }\n  return out;\n}\n\nconst item = $input.first().json || {};\nconst execution = item.execution || {};\nconst workflow = item.workflow || {};\nconst rawMessage = (execution.error && execution.error.message) || item.error || 'Unknown error';\nconst errorMessage = [...wellFormed(String(rawMessage))].slice(0, 500).join('');\nconst node = wellFormed(String(execution.lastNodeExecuted || 'unknown node'));\nconst workflowName = wellFormed(String(workflow.name || 'unknown workflow'));\nconst executionId = execution.id ? wellFormed(String(execution.id)) : '';\n\nconst telegramErrorText = [\n  'Lead workflow error',\n  'Workflow: ' + workflowName,\n  'Node: ' + node,\n  'Error: ' + errorMessage,\n  executionId ? 'Execution ID: ' + executionId : '',\n].filter(Boolean).join('\\n');\n\nconst sheetSafe = (value) => {\n  const s = String(value ?? '');\n  return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s;\n};\nreturn [{\n  json: {\n    received_at: new Date().toISOString(),\n    workflow: workflowName,\n    node,\n    error_message: errorMessage,\n    workflow_sheet: sheetSafe(workflowName),\n    node_sheet: sheetSafe(node),\n    error_message_sheet: sheetSafe(errorMessage),\n    execution_id: executionId,\n    telegram_error_text: telegramErrorText,\n  },\n}];\n"
+   },
+   "id": "format-workflow-error",
+   "name": "Format Workflow Error",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    240,
+    0
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "Errors",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "received_at": "={{ $('Format Workflow Error').first().json.received_at }}",
+      "workflow": "={{ $('Format Workflow Error').first().json.workflow_sheet }}",
+      "node": "={{ $('Format Workflow Error').first().json.node_sheet }}",
+      "error_message": "={{ $('Format Workflow Error').first().json.error_message_sheet }}",
+      "execution_id": "={{ $('Format Workflow Error').first().json.execution_id }}"
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "received_at",
+       "displayName": "received_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "workflow",
+       "displayName": "workflow",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "node",
+       "displayName": "node",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "execution_id",
+       "displayName": "execution_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   },
+   "id": "log-workflow-error",
+   "name": "Log Workflow Error",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    480,
+    0
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "Append the formatted workflow error to Errors (cellFormat RAW). If logging fails, the Telegram alert still goes out."
+  },
+  {
+   "id": "log-dlq-error",
+   "name": "Log to DLQ (Workflow Error)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    720,
+    0
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "onError": "continueErrorOutput",
+   "notes": "RAW cell format (anti formula-injection). Best-effort audit/DLQ write: failure is visible in executions and must not change the caller response.",
+   "parameters": {
+    "resource": "sheet",
+    "operation": "append",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "queued_at": "={{ new Date().toISOString() }}",
+      "dlq_id": "={{ 'dlq_' + Date.now().toString(36) + Math.random().toString(16).slice(2, 10) }}",
+      "stage": "workflow:error",
+      "correlation_id": "",
+      "lead_id": "",
+      "dedupe_key": "",
+      "idempotency_key": "",
+      "payload_json": "={{ JSON.stringify($('Format Workflow Error').first().json) }}",
+      "error_message": "={{ $('Format Workflow Error').first().json.error_message_sheet }}",
+      "attempts": "0",
+      "status": "dead",
+      "last_attempt_at": "",
+      "last_error": "not replayable: workflow error record, see Errors tab / execution"
+     },
+     "matchingColumns": [],
+     "schema": [
+      {
+       "id": "queued_at",
+       "displayName": "queued_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "stage",
+       "displayName": "stage",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "correlation_id",
+       "displayName": "correlation_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "lead_id",
+       "displayName": "lead_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "dedupe_key",
+       "displayName": "dedupe_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "idempotency_key",
+       "displayName": "idempotency_key",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "payload_json",
+       "displayName": "payload_json",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "error_message",
+       "displayName": "error_message",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ],
+     "attemptToConvertTypes": false,
+     "convertFieldsToString": false
+    }
+   }
+  },
+  {
+   "id": "notify-error",
+   "name": "Notify Error on Telegram",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    960,
+    0
+   ],
+   "credentials": {
+    "telegramApi": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Telegram bot"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "parameters": {
+    "chatId": "REPLACE_ME_TELEGRAM_CHAT_ID",
+    "text": "={{ $('Format Workflow Error').first().json.telegram_error_text }}",
+    "additionalFields": {
+     "appendAttribution": false
+    }
+   },
+   "notes": "Plain-text alert (no parse mode): error text with <, > or & cannot break it. If this send fails after retries the execution errors and is retained (saveDataErrorExecution) - the Errors/DLQ rows are the record."
+  },
+  {
+   "id": "dlq-replay-schedule",
+   "name": "DLQ Replay Schedule (15 min)",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    360
+   ],
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "cronExpression",
+       "expression": "*/15 * * * *"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "read-dlq",
+   "name": "Read Queued DLQ Rows",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    240,
+    360
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "alwaysOutputData": true,
+   "parameters": {
+    "resource": "sheet",
+    "operation": "read",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "filtersUI": {
+      "values": [
+       {
+        "lookupColumn": "status",
+        "lookupValue": "queued"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "plan-replay",
+   "name": "Plan DLQ Replay (backoff + jitter)",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    480,
+    360
+   ],
+   "notes": "Ships with the replay HTTP node disabled: configure the main webhook URL + header credential, test with one DLQ row, then enable.",
+   "parameters": {
+    "jsCode": "// DLQ replay planner. Emits one item per queued row with an explicit\n// action: 'replay' (due + replayable stage), 'dead' (attempt cap reached or\n// non-replayable stage -> mark dead for a human), or 'skip' (not due yet, or\n// legacy row without dlq_id -> backfill dlq_id first; health keeps alerting).\n// Due time is measured from last_attempt_at (fallback queued_at) with a\n// deterministic per-row jitter, so re-running the planner never re-rolls\n// the delay. delay = min(30s * 2^attempts, 1h) * (0.5..1.0).\nconst MAX_ATTEMPTS = 5;\nconst REPLAYABLE = ['sheets:storage', 'telegram:notify', 'telegram:duplicate',\n  'audit:duplicates', 'audit:rejected'];\nconst jitterFactor = (seed) => {\n  let h = 0;\n  for (const ch of String(seed)) h = ((h * 31) + ch.codePointAt(0)) >>> 0;\n  return 0.5 + (h % 500) / 1000;\n};\nreturn $input.all()\n  .map((item) => item.json)\n  .filter((row) => row && row.status === 'queued')\n  .map((row) => {\n    const attempts = Number(row.attempts || 0);\n    let payload = {};\n    let payloadOk = true;\n    try { payload = JSON.parse(row.payload_json || ''); }\n    catch (e) { payloadOk = false; }\n    const base = { ...row, attempts, replay_payload: payload };\n    if (!row.dlq_id) {\n      return { json: { ...base, action: 'skip',\n        action_reason: 'missing dlq_id (legacy row): backfill dlq_id to enable replay' } };\n    }\n    if (!REPLAYABLE.includes(row.stage)) {\n      return { json: { ...base, action: 'dead',\n        action_reason: 'stage ' + row.stage + ' is not replayable' } };\n    }\n    if (!payloadOk || !payload || typeof payload !== 'object') {\n      return { json: { ...base, action: 'dead',\n        action_reason: 'payload_json is not a JSON object' } };\n    }\n    if (attempts >= MAX_ATTEMPTS) {\n      return { json: { ...base, action: 'dead',\n        action_reason: 'replay attempt cap (' + MAX_ATTEMPTS + ') reached' } };\n    }\n    const since = Date.parse(row.last_attempt_at || row.queued_at || '') || 0;\n    const ceilingMs = Math.min(3600_000, 30_000 * 2 ** attempts);\n    const delayMs = ceilingMs * jitterFactor(row.dlq_id + ':' + attempts);\n    const due = Date.now() - since >= delayMs;\n    return { json: { ...base, action: due ? 'replay' : 'skip',\n      action_reason: due ? 'due' : 'backoff not elapsed',\n      next_delay_s: Math.round(delayMs / 1000) } };\n  });"
+   }
+  },
+  {
+   "id": "replay-webhook",
+   "name": "Replay to Main Webhook (enable after setup)",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    960,
+    360
+   ],
+   "disabled": true,
+   "onError": "continueRegularOutput",
+   "notes": "DISABLED on import, together with the two DLQ update nodes - enable all three only after one manual replay is verified (expect duplicate/done, not a second Leads row). Full-response + neverError so 4xx/5xx reach the classifier as status codes instead of throwing; network failures take the regular output as an error item and are requeued by the classifier.",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Webhook header secret"
+    }
+   },
+   "parameters": {
+    "method": "POST",
+    "url": "REPLACE_ME_MAIN_WEBHOOK_URL",
+    "authentication": "genericCredentialType",
+    "genericAuthType": "httpHeaderAuth",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "Idempotency-Key",
+       "value": "={{ $json.idempotency_key || $json.dedupe_key }}"
+      },
+      {
+       "name": "X-Correlation-Id",
+       "value": "={{ $json.correlation_id }}"
+      },
+      {
+       "name": "X-DLQ-Replay-Stage",
+       "value": "={{ $json.stage }}"
+      }
+     ]
+    },
+    "sendBody": true,
+    "contentType": "json",
+    "specifyBody": "json",
+    "jsonBody": "={{ JSON.stringify($json.replay_payload) }}",
+    "options": {
+     "timeout": 10000,
+     "response": {
+      "response": {
+       "fullResponse": true,
+       "neverError": true,
+       "responseFormat": "json"
+      }
+     }
+    }
+   }
+  },
+  {
+   "id": "dlq-note",
+   "name": "Wire me as the Error Workflow",
+   "type": "n8n-nodes-base.stickyNote",
+   "typeVersion": 1,
+   "position": [
+    0,
+    -320
+   ],
+   "parameters": {
+    "content": "## Error + DLQ\nSelect this workflow under Settings -> Error Workflow in 01 and 03. Never point a workflow at itself.\nWorkflow-error DLQ rows are written status=dead (records, never replayed - the payload is an error report, not a lead).\nDLQ replay ships DISABLED (HTTP node + both Update DLQ Row nodes): set the main webhook URL, attach header auth, test one row (expect duplicate + row marked done, not a second Leads row), then enable all three together.\nReplay outcomes: 200 done, 400/401/409/413 dead, 429/5xx/network requeue with attempts+1 + last_attempt_at; 5 attempts = dead.",
+    "height": 340,
+    "width": 560,
+    "color": 5
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "// Classify each replay outcome and decide the DLQ row update.\n// Input items align 1:1 (same order) with the planner's 'replay' items:\n// the HTTP node emits exactly one item per input (full response, neverError;\n// network failures arrive as error items on the regular output).\n//   200 accepted/duplicate          -> done\n//   400 on audit:rejected replay    -> done (audit row landed this time)\n//   409 / 400 / 401 / 413           -> dead (human: will never succeed as-is)\n//   429 / 503 / 5xx / network error -> requeue (attempts+1, last_attempt_at)\n//   attempts reaching the cap       -> dead\n// If the HTTP node is still disabled, n8n passes planner items through\n// unchanged: those have no statusCode and no error, and are skipped so a\n// half-enabled replay branch can never burn attempts or mark rows done.\nconst MAX_ATTEMPTS = 5;\nconst planned = $('Plan DLQ Replay (backoff + jitter)').all()\n  .map((i) => i.json).filter((r) => r.action === 'replay');\nconst nowIso = new Date().toISOString();\nreturn $input.all().map((item, idx) => {\n  const row = planned[idx] || {};\n  const out = item.json || {};\n  const statusCode = Number(out.statusCode || 0);\n  const body = (out.body && typeof out.body === 'object') ? out.body : {};\n  const attempts = Number(row.attempts || 0) + 1;\n  let status; let lastError;\n  if (!statusCode && !out.error) {\n    return { json: { dlq_id: row.dlq_id || '', update_action: 'skip',\n      status: row.status || 'queued', attempts: Number(row.attempts || 0),\n      last_attempt_at: row.last_attempt_at || '',\n      last_error: 'replay HTTP node disabled: row untouched' } };\n  }\n  if (statusCode === 200 && ['accepted', 'duplicate'].includes(body.status)) {\n    status = 'done';\n    lastError = body.warning\n      ? 'replayed: ' + body.status + ' with warning ' + body.warning +\n        ' (a fresh DLQ row tracks the remaining failure)'\n      : 'replayed: ' + body.status;\n  } else if (statusCode === 400 && row.stage === 'audit:rejected') {\n    status = 'done'; lastError = 'replayed: rejected again, audit row recorded';\n  } else if ([400, 401, 409, 413].includes(statusCode)) {\n    status = 'dead';\n    lastError = 'replay HTTP ' + statusCode + ' ' + (body.status || '') +\n      ': needs a human, not another replay';\n  } else {\n    status = attempts >= MAX_ATTEMPTS ? 'dead' : 'queued';\n    lastError = statusCode\n      ? 'replay HTTP ' + statusCode + ' ' + (body.status || '')\n      : 'replay network error: ' + String(out.error?.message ?? out.error ?? 'unknown');\n    if (status === 'dead') lastError += ' (attempt cap reached)';\n  }\n  return { json: { dlq_id: row.dlq_id || '', update_action: 'update',\n    status, attempts, last_attempt_at: nowIso,\n    last_error: [...String(lastError)].slice(0, 500).join('') } };\n});"
+   },
+   "id": "classify-replay-outcome",
+   "name": "Classify Replay Outcome",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1200,
+    360
+   ],
+   "notes": "Maps HTTP outcome to done/dead/requeue and computes attempts+1, last_attempt_at, last_error for the DLQ update node."
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "replay-action-cond",
+       "leftValue": "={{ $json.action }}",
+       "rightValue": "replay",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "replay-action",
+   "name": "Replay Action?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    720,
+    520
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "mark-dead-cond",
+       "leftValue": "={{ $json.action }}",
+       "rightValue": "dead",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "mark-dead",
+   "name": "Mark Dead?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    960,
+    520
+   ]
+  },
+  {
+   "parameters": {
+    "conditions": {
+     "options": {
+      "caseSensitive": true,
+      "leftValue": "",
+      "typeValidation": "strict",
+      "version": 2
+     },
+     "conditions": [
+      {
+       "id": "update-row-cond",
+       "leftValue": "={{ $json.update_action }}",
+       "rightValue": "update",
+       "operator": {
+        "type": "string",
+        "operation": "equals"
+       }
+      }
+     ],
+     "combinator": "and"
+    },
+    "options": {}
+   },
+   "id": "update-row",
+   "name": "Update Row?",
+   "type": "n8n-nodes-base.if",
+   "typeVersion": 2.2,
+   "position": [
+    1440,
+    360
+   ]
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "update",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "dlq_id": "={{ $json.dlq_id }}",
+      "status": "={{ $json.status }}",
+      "attempts": "={{ String($json.attempts) }}",
+      "last_attempt_at": "={{ $json.last_attempt_at }}",
+      "last_error": "={{ (() => { const s = String(($json.last_error) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}"
+     },
+     "matchingColumns": [
+      "dlq_id"
+     ],
+     "schema": [
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ]
+    }
+   },
+   "id": "update-dlq-after-replay",
+   "name": "Update DLQ Row (after replay)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1680,
+    360
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "notes": "Writes the replay outcome back to the DLQ row matched on dlq_id: status done/dead/queued, attempts+1, last_attempt_at, last_error. Without this a replayed row would stay queued and replay forever. Ships DISABLED with the replay HTTP node; enable together.",
+   "disabled": true
+  },
+  {
+   "parameters": {
+    "resource": "sheet",
+    "operation": "update",
+    "documentId": {
+     "__rl": true,
+     "value": "REPLACE_ME_SPREADSHEET_ID",
+     "mode": "id"
+    },
+    "sheetName": {
+     "__rl": true,
+     "value": "DLQ",
+     "mode": "name"
+    },
+    "options": {
+     "cellFormat": "RAW"
+    },
+    "columns": {
+     "mappingMode": "defineBelow",
+     "value": {
+      "dlq_id": "={{ $json.dlq_id }}",
+      "status": "dead",
+      "attempts": "={{ String($json.attempts) }}",
+      "last_attempt_at": "={{ new Date().toISOString() }}",
+      "last_error": "={{ (() => { const s = String(($json.action_reason) ?? ''); return /^[ \\t\\r\\n]*[=+\\-@|%]/.test(s) ? \"'\" + s : s; })() }}"
+     },
+     "matchingColumns": [
+      "dlq_id"
+     ],
+     "schema": [
+      {
+       "id": "dlq_id",
+       "displayName": "dlq_id",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "status",
+       "displayName": "status",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "attempts",
+       "displayName": "attempts",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_attempt_at",
+       "displayName": "last_attempt_at",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      },
+      {
+       "id": "last_error",
+       "displayName": "last_error",
+       "required": false,
+       "defaultMatch": false,
+       "display": true,
+       "type": "string",
+       "canBeUsedToMatch": true
+      }
+     ]
+    }
+   },
+   "id": "update-dlq-mark-dead",
+   "name": "Update DLQ Row (mark dead)",
+   "type": "n8n-nodes-base.googleSheets",
+   "typeVersion": 4.5,
+   "position": [
+    1200,
+    520
+   ],
+   "credentials": {
+    "googleSheetsOAuth2Api": {
+     "id": "REPLACE_ME",
+     "name": "REPLACE_ME - Google Sheets account"
+    }
+   },
+   "retryOnFail": true,
+   "maxTries": 3,
+   "waitBetweenTries": 2000,
+   "notes": "Marks non-replayable / attempt-capped DLQ rows dead (matched on dlq_id) so they leave the queue and health stops alerting on them. Ships DISABLED with the replay branch; enable together.",
+   "disabled": true
+  }
+ ],
+ "connections": {
+  "Error Trigger": {
+   "main": [
+    [
+     {
+      "node": "Format Workflow Error",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Format Workflow Error": {
+   "main": [
+    [
+     {
+      "node": "Log Workflow Error",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log Workflow Error": {
+   "main": [
+    [
+     {
+      "node": "Log to DLQ (Workflow Error)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Log to DLQ (Workflow Error)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Log to DLQ (Workflow Error)": {
+   "main": [
+    [
+     {
+      "node": "Notify Error on Telegram",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Notify Error on Telegram",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "DLQ Replay Schedule (15 min)": {
+   "main": [
+    [
+     {
+      "node": "Read Queued DLQ Rows",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Read Queued DLQ Rows": {
+   "main": [
+    [
+     {
+      "node": "Plan DLQ Replay (backoff + jitter)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Plan DLQ Replay (backoff + jitter)": {
+   "main": [
+    [
+     {
+      "node": "Replay Action?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Replay Action?": {
+   "main": [
+    [
+     {
+      "node": "Replay to Main Webhook (enable after setup)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    [
+     {
+      "node": "Mark Dead?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Mark Dead?": {
+   "main": [
+    [
+     {
+      "node": "Update DLQ Row (mark dead)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    []
+   ]
+  },
+  "Replay to Main Webhook (enable after setup)": {
+   "main": [
+    [
+     {
+      "node": "Classify Replay Outcome",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Classify Replay Outcome": {
+   "main": [
+    [
+     {
+      "node": "Update Row?",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Update Row?": {
+   "main": [
+    [
+     {
+      "node": "Update DLQ Row (after replay)",
+      "type": "main",
+      "index": 0
+     }
+    ],
+    []
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "saveManualExecutions": false,
+  "saveDataSuccessExecution": "none",
+  "saveDataErrorExecution": "all",
+  "timezone": "UTC"
+ },
+ "meta": {
+  "templateCredsSetupCompleted": false
+ }
+}
