@@ -1,5 +1,9 @@
 # Lead Intake Automation — every form lead stored once, alerted, or in the DLQ
 
+![Cover](docs/cover.png)
+
+**▶ [Watch the narrated demo](docs/demo.mp4)** — animated explainer with synthetic English voice-over and burned captions (not a screen recording, not a client result).
+
 **Every lead is accounted for — stored once, answered duplicate, or routed to a response, an alert, or the DLQ.** An authenticated
 form webhook that validates and normalizes submissions (including Persian /
 Arabic digits), rejects spam with an audit trail, deduplicates
